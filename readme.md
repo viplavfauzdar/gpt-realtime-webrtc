@@ -1,5 +1,7 @@
 # GPT Realtime WebRTC
 
+![Demo Screenshot](image.png)
+
 A demo/proof-of-concept voice assistant using OpenAI `gpt-realtime` with WebRTC.
 
 ## Prerequisites
