@@ -1,0 +1,241 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>GPT Realtime – WebRTC</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 20px; }
+    button { padding: 8px 12px; margin-right: 8px; }
+    #log { white-space: pre-wrap; border: 1px solid #ddd; padding: 12px; height: 220px; overflow: auto; margin-top: 12px; }
+  </style>
+</head>
+<body>
+  <h1>GPT Realtime – WebRTC</h1>
+  <p>
+    <button id="connect">Connect</button>
+    <button id="disconnect" disabled>Disconnect</button>
+    <button id="talk" disabled>Hold to Talk (push-to-talk)</button>
+    <select id="voice">
+      <option value="verse">verse</option>
+      <option value="alloy">alloy</option>
+      <option value="ash">ash</option>
+      <option value="ballad">ballad</option>
+      <option value="coral">coral</option>
+      <option value="echo">echo</option>
+      <option value="shimmer">shimmer</option>
+      <option value="cedar">cedar</option>
+      <option value="marin">marin</option>
+      <option value="sage">sage</option>
+    </select>
+    <label style="margin-left:8px"><input type="checkbox" id="voiceToggle"> Voice replies</label>
+    <button id="reset" disabled>Reset Context</button>
+  </p>
+  <audio id="speaker" autoplay playsinline></audio>
+  <div id="log"></div>
+
+  <script>
+    const connectBtn = document.getElementById('connect');
+    const disconnectBtn = document.getElementById('disconnect');
+    const talkBtn = document.getElementById('talk');
+    const resetBtn = document.getElementById('reset');
+    const voiceSel = document.getElementById('voice');
+    const speaker = document.getElementById('speaker');
+    const logEl = document.getElementById('log');
+
+    let pc, dc, micStream, ephemeralKey;
+
+    function safeSend(obj) {
+      if (!dc || dc.readyState !== 'open') {
+        log('[warn] data channel not open; dropped message');
+        return;
+      }
+      dc.send(JSON.stringify(obj));
+    }
+
+    function log(v) {
+      logEl.textContent += (typeof v === 'string' ? v : JSON.stringify(v)) + '\n';
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+
+    function disconnect() {
+      try { if (dc && dc.readyState !== 'closed') dc.close(); } catch(e) { /* ignore */ }
+      try { if (pc && pc.connectionState !== 'closed') pc.close(); } catch(e) { /* ignore */ }
+      if (micStream) {
+        try { micStream.getTracks().forEach(t => t.stop()); } catch(e) { /* ignore */ }
+        micStream = null;
+      }
+      try { speaker.srcObject = null; } catch(e) { /* ignore */ }
+      ephemeralKey = null;
+      // Reset UI state
+      connectBtn.disabled = false;
+      disconnectBtn.disabled = true;
+      talkBtn.disabled = true;
+      resetBtn.disabled = true;
+      log('(client) disconnected');
+    }
+
+    async function getSession() {
+      const r = await fetch('/session');
+      if (!r.ok) throw new Error(await r.text());
+      return r.json(); // contains client_secret.value
+    }
+
+    async function connect() {
+      log('Fetching ephemeral session…');
+      const session = await getSession();
+      ephemeralKey = session?.client_secret?.value;
+      if (!ephemeralKey) throw new Error('No ephemeral key in /session response');
+
+      // 1) Build RTCPeerConnection
+      pc = new RTCPeerConnection();
+
+      pc.onconnectionstatechange = () => log(`(pc) ${pc.connectionState}`);
+      pc.oniceconnectionstatechange = () => log(`(ice) ${pc.iceConnectionState}`);
+
+      // 2) Data channel for events (send JSON commands; receive model events)
+      dc = pc.createDataChannel('oai-events');
+      dc.onopen = () => {
+        log('(data) open');
+        // Initial instructions AFTER channel is open
+        safeSend({
+          type: 'session.update',
+          session: {
+            instructions: 'You are a concise, friendly voice assistant. Keep replies short.',
+            voice: voiceSel.value
+          }
+        });
+        talkBtn.disabled = false;
+        resetBtn.disabled = false;
+      };
+
+      dc.onmessage = (e) => {
+        try {
+          const msg = JSON.parse(e.data);
+          if (msg.type === 'response.output_text.delta' && msg.delta) {
+            // Stream text tokens inline
+            log(msg.delta);
+            return;
+          }
+          if (msg.type === 'response.completed') {
+            log('\n');
+            return;
+          }
+          if (msg.type === 'error') {
+            // Pretty-print entire error object so we can see fields like code/message
+            log('[error] ' + JSON.stringify(msg, null, 2));
+            return;
+          }
+          // For all other events, pretty-print the full object so we can inspect it
+          log('[event] ' + JSON.stringify(msg, null, 2));
+        } catch (_) {
+          // Sometimes frames are not JSON; log raw payload
+          log(e.data);
+        }
+      };
+
+      // 3) Local mic → add as track
+      micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      micStream.getTracks().forEach(t => pc.addTrack(t, micStream));
+
+      // 4) Remote audio from model → play it
+      pc.ontrack = (e) => {
+        // OpenAI sends an audio MediaStream—attach it to <audio>
+        speaker.srcObject = e.streams[0];
+      };
+
+      // 5) Create SDP offer
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+
+      // Wait for ICE gathering to complete so the SDP includes candidates
+      await new Promise((resolve) => {
+        if (pc.iceGatheringState === 'complete') return resolve();
+        function check() {
+          if (pc.iceGatheringState === 'complete') {
+            pc.removeEventListener('icegatheringstatechange', check);
+            resolve();
+          }
+        }
+        pc.addEventListener('icegatheringstatechange', check);
+      });
+
+      // 6) Send offer SDP to OpenAI; get answer SDP
+      const baseUrl = 'https://api.openai.com/v1/realtime';
+      const model = 'gpt-realtime';
+      const resp = await fetch(`${baseUrl}?model=${encodeURIComponent(model)}`, {
+        method: 'POST',
+        body: pc.localDescription.sdp,
+        headers: {
+          Authorization: `Bearer ${ephemeralKey}`,
+          'Content-Type': 'application/sdp',
+          'OpenAI-Beta': 'realtime=v1'
+        }
+      });
+      const answer = { type: 'answer', sdp: await resp.text() };
+      await pc.setRemoteDescription(answer);
+
+      connectBtn.disabled = true;
+      disconnectBtn.disabled = false;
+      log('Connected via WebRTC ✔');
+    }
+
+    // Push-to-talk: while pressed, send mic frames; release to ask for response
+    // With WebRTC the audio is already flowing as an RTP track; to “ask”, request a response
+    function startTalking() {
+      if (!dc || dc.readyState !== 'open') return;
+      // Optionally mark a new turn
+      safeSend({ type: 'response.cancel' }); // cancel any current
+      log('(you) speaking…');
+    }
+    function stopTalking() {
+      if (!dc || dc.readyState !== 'open') return;
+      const voiceToggle = document.getElementById('voiceToggle');
+      const wantVoice = !!(voiceToggle && voiceToggle.checked);
+      // Ask model to respond, with audio only if toggled on
+      const payload = {
+        type: 'response.create',
+        response: {
+          modalities: wantVoice ? ['audio','text'] : ['text']
+        }
+      };
+      if (wantVoice) {
+        payload.response.audio = { voice: voiceSel.value };
+      }
+      safeSend(payload);
+      log(`(you) stop — requested ${wantVoice ? 'audio+text' : 'text-only'} reply`);
+    }
+
+    connectBtn.onclick = connect;
+    disconnectBtn.onclick = disconnect;
+
+    // Mouse push-to-talk
+    talkBtn.onmousedown = startTalking;
+    talkBtn.onmouseup = stopTalking;
+    talkBtn.onmouseleave = (e) => { if (e.buttons === 1) stopTalking(); };
+
+    // Keyboard push-to-talk (Space)
+    window.addEventListener('keydown', (e) => {
+      if (e.code === 'Space' && !e.repeat) { e.preventDefault(); startTalking(); }
+    });
+    window.addEventListener('keyup', (e) => {
+      if (e.code === 'Space') { e.preventDefault(); stopTalking(); }
+    });
+
+    resetBtn.onclick = () => {
+      if (!dc || dc.readyState !== 'open') return;
+      safeSend({
+        type: 'session.update',
+        session: { instructions: 'You are a concise, friendly voice assistant.', voice: voiceSel.value }
+      });
+      log('(context reset)');
+    };
+
+    window.addEventListener('beforeunload', () => {
+      try { if (dc && dc.readyState !== 'closed') dc.close(); } catch(_) {}
+      try { if (pc && pc.connectionState !== 'closed') pc.close(); } catch(_) {}
+      try { if (micStream) micStream.getTracks().forEach(t => t.stop()); } catch(_) {}
+    });
+  </script>
+</body>
+</html>
